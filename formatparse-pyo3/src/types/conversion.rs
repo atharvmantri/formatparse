@@ -33,28 +33,19 @@ pub fn validate_alignment_precision(spec: &FieldSpec, value: &str, case_sensitiv
         let fill_ch = spec.fill.unwrap_or(' ');
         // Fill on the side the alignment never pads is content, so only an exact-case
         // match counts there (`{:x<8.8}` must accept a value starting with "X").
-        let leading_fill = value.chars().next().filter(|&c| {
-            crate::types::builtin_convert::match_fill_char(
-                c,
-                fill_ch,
-                case_sensitive || align == '<',
-            )
-        });
-        let trailing_fill = value.chars().next_back().filter(|&c| {
-            crate::types::builtin_convert::match_fill_char(
-                c,
-                fill_ch,
-                case_sensitive || align == '>',
-            )
-        });
-        let has_leading_fill = leading_fill.is_some();
-        let has_trailing_fill = trailing_fill.is_some();
+        let leading_count = crate::types::builtin_convert::leading_fill_len(
+            value,
+            fill_ch,
+            case_sensitive || align == '<',
+        );
+        let trailing_count = crate::types::builtin_convert::trailing_fill_len(
+            value,
+            fill_ch,
+            case_sensitive || align == '>',
+        );
+        let has_leading_fill = leading_count > 0;
+        let has_trailing_fill = trailing_count > 0;
 
-        // Count leading and trailing fill characters
-        let leading_count =
-            leading_fill.map_or(0, |f| value.chars().take_while(|&c| c == f).count());
-        let trailing_count =
-            trailing_fill.map_or(0, |f| value.chars().rev().take_while(|&c| c == f).count());
         // The two runs overlap when the entire field consists of fill characters.
         let content_len = value_len.saturating_sub(leading_count + trailing_count);
 
@@ -220,7 +211,14 @@ pub(crate) fn converter_key(spec: &FieldSpec) -> &str {
     match &spec.field_type {
         FieldType::Custom(name) => name.as_str(),
         FieldType::String => "s",
-        FieldType::Integer => "d",
+        FieldType::Integer => match spec.original_type_char {
+            Some('x') => "x",
+            Some('X') => "X",
+            Some('o') => "o",
+            Some('b') => "b",
+            Some('i') => "i",
+            _ => "d",
+        },
         FieldType::Float if spec.original_type_char == Some('F') => "F",
         FieldType::Float => "f",
         FieldType::Boolean => "b",
@@ -230,8 +228,14 @@ pub(crate) fn converter_key(spec: &FieldSpec) -> &str {
         FieldType::NonWhitespace => "S",
         FieldType::NonDigits => "D",
         FieldType::NumberWithThousands => "n",
-        FieldType::Scientific => "e",
-        FieldType::GeneralNumber => "g",
+        FieldType::Scientific => match spec.original_type_char {
+            Some('E') => "E",
+            _ => "e",
+        },
+        FieldType::GeneralNumber => match spec.original_type_char {
+            Some('G') => "G",
+            _ => "g",
+        },
         FieldType::Percentage => "%",
         FieldType::DateTimeISO => "ti",
         FieldType::DateTimeRFC2822 => "te",

@@ -1,7 +1,9 @@
-use crate::match_rs::{Evaluation, Match, MatchInit};
+use crate::match_rs::{Evaluation, Match, MatchInit, SavedCapture};
 use crate::result::{ChildCaptures, ParseResult};
+use crate::types::builtin_convert::parse_integer_text;
 use crate::types::conversion::validate_alignment_precision_for_capture;
 use fancy_regex::Captures;
+use formatparse_core::FieldType;
 use pyo3::prelude::*;
 use pyo3::IntoPyObjectExt;
 use std::collections::HashMap;
@@ -59,6 +61,10 @@ pub fn match_layout(
                 (!(text.is_empty() && omitted(i))).then_some((text, range.start))
             })
         }
+        LayoutMatch::DirectPair(ranges) => materialize(&selected, (0, ctx.string.len()), |i| {
+            let range = ranges.get(i)?;
+            Some((&ctx.string[range.clone()], range.start))
+        }),
         LayoutMatch::Regex(captures) => {
             let full = captures.get(0).ok_or_else(|| {
                 pyo3::exceptions::PyRuntimeError::new_err("regex match missing capture group 0")
@@ -94,20 +100,58 @@ fn materialize<'a>(
     let fields = ctx.fields;
     let py = ctx.py;
     let count = fields.field_count;
-    let mut saved =
-        (matches!(ctx.evaluation, Evaluation::Deferred(_))).then(|| Vec::with_capacity(count));
+    if matches!(ctx.evaluation, Evaluation::Deferred(_)) {
+        // Keep offsets with each capture. Group them by field name only if evaluated.
+        let captures = (0..count)
+            .map(|i| {
+                capture(i).map(|(text, start)| SavedCapture {
+                    text: text.to_owned(),
+                    span: (start, start + text.len()),
+                })
+            })
+            .collect();
+        let raw = Match::new(MatchInit {
+            pattern: ctx.pattern.to_owned(),
+            case_sensitive: ctx.case_sensitive,
+            fields: fields.clone(),
+            captures,
+            span,
+        });
+        return Ok(Some(ctx.evaluation.wrap(py, raw)?));
+    }
     let mut fixed = Vec::new();
     let mut named: HashMap<String, Py<PyAny>> = HashMap::new();
+    // Compare a leading pair before allocating spans or Python values.
+    // Restrict this to the first two fields to preserve conversion order.
+    let mut converted_prefix = 0;
+    if fields.repeated_fields.first() == Some(&(0, 1))
+        && matches!(ctx.evaluation, Evaluation::Eager(_))
+        && ctx.custom_converters.is_empty()
+        && !fields.has_nested_dict_fields[0]
+    {
+        let integer = |i: usize| {
+            let spec = &fields.field_specs[i];
+            if !matches!(spec.field_type, FieldType::Integer) {
+                return None;
+            }
+            parse_integer_text(spec, capture(i)?.0, ctx.case_sensitive).ok()
+        };
+        // Missing captures and conversion errors take the ordinary path.
+        if let (Some(a), Some(b), Some(name)) = (integer(0), integer(1), &fields.field_names[0]) {
+            if a != b {
+                return Ok(None);
+            }
+            named.insert(name.clone(), a.into_py_any(py)?);
+            converted_prefix = 2;
+        }
+    }
+
     let mut children = ChildCaptures::new();
     let mut field_spans = crate::field_spans::FieldSpans::with_capacity(count);
     let mut position = 0;
 
     for (i, spec) in fields.field_specs.iter().enumerate() {
-        let captured = capture(i);
-        if let Some(saved) = &mut saved {
-            saved.push(captured.map(|(text, _)| text.to_owned()));
-        }
-        let Some((text, start)) = captured else {
+        let Some((text, start)) = capture(i) else {
             continue;
         };
         let end = start + text.len();
@@ -115,14 +159,11 @@ fn materialize<'a>(
         let key = name.clone().unwrap_or_else(|| position.to_string());
         let date_fragment = fields.strftime_leader[i].is_some_and(|leader| leader != i);
         field_spans.record(key, (start, end), date_fragment);
-        if date_fragment {
+        if date_fragment || i < converted_prefix {
             continue;
         }
         if name.is_none() {
             position += 1;
-        }
-        if matches!(ctx.evaluation, Evaluation::Deferred(_)) {
-            continue;
         }
         let converted = if let Some(leader) = fields.strftime_leader[i] {
             fields
@@ -173,19 +214,7 @@ fn materialize<'a>(
         }
     }
 
-    if let Some(captures) = saved {
-        let raw = Match::new(MatchInit {
-            pattern: ctx.pattern.to_owned(),
-            case_sensitive: ctx.case_sensitive,
-            fields: fields.clone(),
-            captures,
-            span,
-            field_spans,
-        });
-        Ok(Some(ctx.evaluation.wrap(py, raw)?))
-    } else {
-        let result =
-            ParseResult::new_with_spans(fixed, named, span, field_spans).with_children(children);
-        Ok(Some(Py::new(py, result)?.into_py_any(py)?))
-    }
+    let result =
+        ParseResult::new_with_spans(fixed, named, span, field_spans).with_children(children);
+    Ok(Some(Py::new(py, result)?.into_py_any(py)?))
 }

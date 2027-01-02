@@ -1,5 +1,8 @@
 """Comprehensive tests for BidirectionalPattern and BidirectionalResult"""
 
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+
 import pytest
 
 from formatparse import BidirectionalPattern, parse
@@ -74,6 +77,37 @@ def test_validation_integer_width():
     assert any(
         "width" in str(err).lower() or "exceeds" in str(err).lower() for err in errors
     )
+
+
+@pytest.mark.parametrize(
+    "spec, fits, overflows",
+    [
+        ("02x", 255, 256),
+        ("02X", 255, 256),
+        ("04b", 15, 16),
+        ("03o", 511, 512),
+        ("03x", -255, -256),
+        ("+#05x", 255, 256),
+        ("*>#5X", 4095, 4096),
+        (" 04o", 511, 512),
+        ("04d", 9999, 10000),
+    ],
+)
+def test_integer_width_uses_presentation(spec, fits, overflows):
+    pattern = BidirectionalPattern("{n:" + spec + "}")
+    assert pattern.validate({"n": fits}) == (True, [])
+    valid, errors = pattern.validate({"n": overflows})
+    assert not valid
+    assert "exceeds width" in errors[0]
+
+
+def test_positional_radix_width():
+    pattern = BidirectionalPattern("{:02x}/{:04b}")
+    assert pattern.validate((255, 15)) == (True, [])
+    valid, errors = pattern.validate((255, 16))
+    assert not valid
+    assert len(errors) == 1
+    assert "Field '1'" in errors[0]
 
 
 def test_validation_type_constraint():
@@ -244,6 +278,119 @@ def test_float_type_validation():
     assert not valid
 
 
+@pytest.mark.parametrize(
+    "spec,value",
+    [
+        ("s", 123),
+        (">12s", 123),
+        ("e", "abc"),
+        ("E", "abc"),
+        ("g", "abc"),
+        ("G", "abc"),
+        ("%", "abc"),
+        (".2%", "x"),
+        ("\n>8s", 123),
+        ("\n>8.2%", "x"),
+    ],
+)
+@pytest.mark.parametrize("named", [False, True])
+def test_explicit_format_type_validation(spec, value, named):
+    name = "value" if named else ""
+    formatter = BidirectionalPattern("{" + name + ":" + spec + "}")
+    values = {name: value} if named else [value]
+    valid, errors = formatter.validate(values)
+    assert not valid
+    assert any(f"Field '{name or 0}'" in error for error in errors)
+    with pytest.raises((ValueError, TypeError)):
+        formatter.format(values)
+
+
+@pytest.mark.parametrize(
+    "spec,value",
+    [
+        ("s", "word"),
+        ("e", 12),
+        ("E", 12.5),
+        ("g", Decimal("12.5")),
+        ("G", 12),
+        ("%", 0.125),
+        (".2%", Decimal("0.125")),
+        ("%>12.2%", 0.125),
+        ("\n>8s", "word"),
+        ("\n>8.2%", 0.125),
+    ],
+)
+def test_explicit_format_valid_values(spec, value):
+    formatter = BidirectionalPattern("{value:" + spec + "}")
+    assert formatter.validate({"value": value}) == (True, [])
+    assert formatter.format({"value": value}) == format(value, spec)
+
+
+@pytest.mark.parametrize(
+    "pattern,value",
+    [
+        ("{value}", 123),
+        ("{value:>12}", 123),
+        ("{value:s>12}", 123),
+        ("{value!s:s}", 123),
+        ("{value!r:s}", 123),
+        ("{value!a:s}", 123),
+        ("{value:%Y-%m-%d}", date(2026, 12, 31)),
+        ("{value:%Y%%}", date(2026, 12, 31)),
+    ],
+)
+def test_explicit_format_preserves_implicit_and_datetime_fields(pattern, value):
+    formatter = BidirectionalPattern(pattern)
+    assert formatter.validate({"value": value}) == (True, [])
+    assert formatter.format({"value": value}) == pattern.format(value=value)
+
+
+@pytest.mark.parametrize(
+    "spec,text,value",
+    [
+        ("s", "word", 123),
+        ("e", "1.2e+03", "abc"),
+        ("g", "12.5", "abc"),
+        ("%", "12.5%", "abc"),
+    ],
+)
+def test_changed_result_validates_explicit_format_type(spec, text, value):
+    formatter = BidirectionalPattern("{value:" + spec + "}")
+    result = formatter.parse(text)
+    assert result is not None
+    assert result.validate() == (True, [])
+    result.named["value"] = value
+    assert not result.validate()[0]
+
+
+@pytest.mark.parametrize(
+    "pattern,values,expected_type",
+    [
+        ("{{literal}} {value:s}", {"value": 123}, "str"),
+        ("{value!s:g}", {"value": 123}, "a number"),
+        ("{value!r:%}", {"value": 123}, "a number"),
+        ("{value}/{value:s}", {"value": 123}, "str"),
+        ("{outer:{inner:d}}:{value:s}", {"outer": {"inner": 12}, "value": 123}, "str"),
+    ],
+)
+def test_explicit_format_type_tracks_fields_and_conversions(
+    pattern, values, expected_type
+):
+    formatter = BidirectionalPattern(pattern)
+    valid, errors = formatter.validate(values)
+    assert not valid
+    assert len(errors) == 1
+    assert errors[0].startswith(f"Field 'value': expected {expected_type},")
+
+
+def test_explicit_format_type_numbered_fields():
+    formatter = BidirectionalPattern("{1:e} {0:s}")
+    assert formatter.validate(["word", 42]) == (True, [])
+    assert formatter.format(["word", 42]) == "4.200000e+01 word"
+    assert not formatter.validate(["word", "abc"])[0]
+    assert not formatter.validate([123, 42])[0]
+
+
 def test_parse_no_match():
     """Test parsing when pattern doesn't match"""
     formatter = BidirectionalPattern("{name:>10}: {value:05d}")
@@ -381,3 +528,126 @@ def test_validate_positional_list_like_tuple():
     invalid = ["Alice", "not a number"]
     assert formatter.validate(invalid) == formatter.validate(tuple(invalid))
     assert not formatter.validate(invalid)[0]
+
+
+def test_optional_field_round_trip_issue_320():
+    """Plain ``{name?}`` fields format both from a parse result and a dict (#320)."""
+    p = BidirectionalPattern("{name}, {city?}")
+    r = p.parse("Ada, London")
+    assert r is not None
+    assert r.format() == "Ada, London"
+    assert p.format({"name": "Ada", "city": "London"}) == "Ada, London"
+
+
+def test_optional_field_absent_and_changed_issue_320():
+    p = BidirectionalPattern("{name}, {city?}")
+    assert p.format({"name": "Ada"}) == "Ada"
+    assert p.format({"name": "Ada", "city": None}) == "Ada"
+    r = p.parse("Ada, London")
+    assert r is not None
+    r.named["city"] = "Paris"
+    assert r.format() == "Ada, Paris"
+    del r.named["city"]
+    assert r.format() == "Ada"
+
+
+def test_optional_field_with_escaped_braces_issue_320():
+    p = BidirectionalPattern("{{{name}}} {city?}")
+    assert p.format({"name": "Ada", "city": "London"}) == "{Ada} London"
+    assert p.format({"name": "Ada"}) == "{Ada}"
+
+
+def test_typed_optional_marker_is_required_issue_320():
+    """``{b?:d}``, ``{?}`` and ``{0?}`` are required for the parser, so a missing value raises."""
+    p = BidirectionalPattern("{a} {b?:d}")
+    assert p.format({"a": "x", "b": 5}) == "x 5"
+    with pytest.raises(KeyError):
+        p.format({"a": "x"})
+    r = BidirectionalPattern("{?} {b}").parse("1 2")
+    assert r is not None
+    assert r.format() == "1 2"
+
+
+@pytest.mark.parametrize(
+    "code, text, written",
+    [
+        ("ti", "2024-01-02", "2024-01-02T00:00:00"),
+        ("ti", "2024-01-02 03:04:05.25Z", "2024-01-02T03:04:05.250000+00:00"),
+        ("tg", "1/2/2024", "01/02/2024 00:00:00"),
+        ("tg", "20/1/1972 10:21:36 PM +1:30", "20/01/1972 22:21:36 +0130"),
+        ("ta", "1/20/1972 12:21 AM -03:30", "01/20/1972 00:21:00 -0330"),
+        ("te", "20 Jan 1972 10:21:36 -0030", "Thu, 20 Jan 1972 10:21:36 -0030"),
+        ("th", "21/Nov/2011:00:07:11 +0000", "21/Nov/2011:00:07:11 +0000"),
+        ("tt", "10:21 PM -5:30", "22:21:00 -0530"),
+        ("tt", "10:20:30", "10:20:30"),
+        ("tc", "Thu Jan 20 10:21:36 1972", "Thu Jan 20 10:21:36 1972"),
+        ("ts", "Nov 9 03:37:44", "Nov  9 03:37:44"),
+    ],
+)
+@pytest.mark.parametrize("name", ["", "d"])
+def test_builtin_date_round_trip_issue_361(code, text, written, name):
+    pattern = BidirectionalPattern(f"at {{{name}:{code}}} ok")
+    result = pattern.parse(f"at {text} ok")
+    assert result is not None
+    assert result.validate() == (True, [])
+    assert result.format() == f"at {written} ok"
+    again = pattern.parse(result.format())
+    assert again is not None
+    assert (again.named, again.fixed) == (result.named, result.fixed)
+
+
+def test_builtin_date_changed_value_issue_361():
+    result = BidirectionalPattern("{when:te} {n:d}").parse(
+        "Mon, 15 Jan 2024 10:30:00 +0200 5"
+    )
+    assert result is not None
+    result.named["when"] += timedelta(days=1)
+    assert result.format() == "Tue, 16 Jan 2024 10:30:00 +0200 5"
+    assert BidirectionalPattern("{:ti}|{:tg}|{:ta}").format([date(2024, 1, 2)] * 3) == (
+        "2024-01-02|02/01/2024|01/02/2024"
+    )
+
+
+UTC_NOON = datetime(2024, 1, 2, 12, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "code, value, reason",
+    [
+        ("te", datetime(2024, 1, 2), "needs a UTC offset"),
+        ("th", datetime(2024, 1, 2), "needs a UTC offset"),
+        ("tc", UTC_NOON, "has no UTC offset"),
+        ("ts", UTC_NOON, "has no UTC offset"),
+        ("tg", datetime(2024, 1, 2, microsecond=1), "no fractional seconds"),
+        ("tt", time(1, 2, 3, 4), "no fractional seconds"),
+        ("tt", UTC_NOON, "expected time, got datetime"),
+        ("ti", time(1, 2), "expected datetime, got time"),
+        ("te", date(2024, 1, 2), "expected datetime, got date"),
+        (
+            "ti",
+            datetime(2024, 1, 2, tzinfo=timezone(timedelta(seconds=90))),
+            "whole number of minutes",
+        ),
+    ],
+)
+def test_builtin_date_that_does_not_fit_issue_361(code, value, reason):
+    pattern = BidirectionalPattern(f"{{d:{code}}}")
+    with pytest.raises(ValueError, match=reason):
+        pattern.format({"d": value})
+    valid, errors = pattern.validate({"d": value})
+    assert not valid
+    assert len(errors) == 1
+    assert reason in errors[0]
+
+
+def test_builtin_date_rejects_other_values_issue_361():
+    pattern = BidirectionalPattern("{d:ti}")
+    assert pattern.validate({"d": "2024-01-02"}) == (
+        False,
+        ["Field 'd': expected datetime, got str"],
+    )
+    with pytest.raises(ValueError):
+        pattern.format({"d": "2024-01-02"})
+    # A converter registered for the code decides what its values are.
+    custom = BidirectionalPattern("{d:ti}", extra_types={"ti": str})
+    assert custom.validate({"d": "2024-01-02"}) == (True, [])

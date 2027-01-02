@@ -217,6 +217,15 @@ def test_search_rejected_pair(benchmark, pattern, digit, tail):
 
 
 @pytest.mark.benchmark
+def test_deferred_match_creation(benchmark):
+    parser = compile("{x:f} {n:d}")
+    match = benchmark(parser.parse, "3.14 42", evaluate_result=False)
+    result = match.evaluate_result()
+    assert result.named == {"x": 3.14, "n": 42}
+    assert result.spans == {"x": (0, 4), "n": (5, 7)}
+
+
+@pytest.mark.benchmark
 def test_deferred_case_insensitive_padding(benchmark):
     parser = compile("{x:X>8F}|{x:X>8F}")
     text = "x" * 4000 + "1.0|2.0"
@@ -398,6 +407,40 @@ def test_compiled_trailing_text(benchmark, length):
 
 
 @pytest.mark.benchmark
+@pytest.mark.parametrize("length", [64, 1024, 4096])
+@pytest.mark.parametrize(
+    "pattern, suffix, value",
+    [
+        pytest.param("{message} END", " END", None, id="literal"),
+        pytest.param("{message} {id:d}", " 42", 42, id="integer"),
+    ],
+)
+def test_compiled_leading_text(benchmark, length, pattern, suffix, value):
+    """Measure a long leading message independently of trailing text (#301)."""
+    parser = compile(pattern)
+    message = "x" * length
+    text = message + suffix
+    expected = {"message": message}
+    spans = {"message": (0, length)}
+    if value is not None:
+        expected["id"] = value
+        spans["id"] = (length + 1, len(text))
+    result = parser.parse(text)
+    assert result.named == expected
+    assert result.spans == spans
+    benchmark(parser.parse, text)
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize("pattern", ["{message} END", "{message} {id:d}"])
+def test_compiled_leading_text_miss(benchmark, pattern):
+    parser = compile(pattern)
+    text = "x" * 4096 + " invalid"
+    assert parser.parse(text) is None
+    benchmark(parser.parse, text)
+
+
+@pytest.mark.benchmark
 @pytest.mark.parametrize(
     "pattern, text, expected",
     [
@@ -438,6 +481,72 @@ def test_compiled_custom_converter_miss_after_mutation(benchmark, initial_patter
     assert parser.parse("-1") is None
     assert parser.parse("ff").named == {"n": 255}
     assert benchmark(parser.parse, "bad-42 | Rome") is None
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize("repeat", [True, False], ids=["same-object", "distinct"])
+@pytest.mark.parametrize(
+    "start, fill, length",
+    [
+        pytest.param("oops=a", "a", 16384, id="prefix"),
+        pytest.param("code=!", "a", 16384, id="field"),
+        pytest.param("code=Ū", "K", 1024, id="unicode"),
+    ],
+)
+def test_compiled_long_early_miss(benchmark, repeat, start, fill, length):
+    """Separate repeated validation from scanning independent rows (#285)."""
+
+    @with_pattern("[!]+")
+    def token(text):
+        return text
+
+    parse_row = compile("code={v:Token}:end", {"Token": token}).parse
+    assert parse_row("code=ab:end") is None
+    token.pattern = rf"[a-z]{{1,{length}}}"
+    assert parse_row("code=ab:end").spans == {"v": (5, 7)}
+    rows = tuple(start + fill * (length - 1) + ":end" for _ in range(64))
+    if repeat:
+        rows = (rows[0],) * len(rows)
+    assert all(parse_row(row) is None for row in rows)
+
+    def reject_rows():
+        for row in rows:
+            parse_row(row)
+
+    benchmark(reject_rows)
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize("fill", ["é", "漢"], ids=["latin1", "wide"])
+def test_compiled_long_non_ascii_miss(benchmark, fill):
+    """Reject rows that have no stored UTF-8 yet (#285)."""
+    parse_row = compile("code={value:d}").parse
+
+    def fresh_rows():
+        return (["xyz" + fill * 4096 + f"{i:04d}" for i in range(64)],), {}
+
+    def reject_rows(rows):
+        for row in rows:
+            assert parse_row(row) is None
+
+    benchmark.pedantic(reject_rows, setup=fresh_rows, rounds=50)
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize("size", [1024, 16_384, 65_536])
+def test_compiled_long_early_miss_stream(benchmark, size):
+    """Include allocation so Python can reuse a previous row's address (#285)."""
+    parse_row = compile("code={value:d}").parse
+    prefix = "x" * (size - 4)
+    endings = tuple(f"{i:04d}" for i in range(64))
+    assert all(parse_row(prefix + end) is None for end in endings)
+
+    def reject_stream():
+        for end in endings:
+            # Keep no reference to the complete row between calls.
+            parse_row(prefix + end)
+
+    benchmark(reject_stream)
 
 
 @pytest.mark.benchmark

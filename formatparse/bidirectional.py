@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import date, datetime, time
 from decimal import Decimal
 from string import Formatter
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
@@ -106,6 +107,154 @@ class _FixedDecimal:
         return format(self.value, spec)
 
 
+def _offset(value: datetime | time) -> str:
+    """The UTC offset as ``+HHMM``, or an empty string for a naive value."""
+    offset = value.utcoffset()
+    if offset is None:
+        if value.tzinfo is not None:
+            raise ValueError("its timezone has no fixed UTC offset")
+        return ""
+    seconds = offset.total_seconds()
+    if seconds % 60:
+        raise ValueError("its UTC offset is not a whole number of minutes")
+    hours, minutes = divmod(int(abs(seconds)) // 60, 60)
+    return f"{'-' if seconds < 0 else '+'}{hours:02d}{minutes:02d}"
+
+
+def _render_date(value: date | time, code: str) -> str:
+    """Write a date or time in the layout that a ``:ti``-style field parses.
+
+    Raises ValueError if the layout has no place for a part of the value.
+    """
+    if code == "tt":
+        if not isinstance(value, time):
+            raise ValueError(f"expected time, got {type(value).__name__}")
+    elif isinstance(value, time):
+        raise ValueError("expected datetime, got time")
+    elif not isinstance(value, datetime):
+        if code == "ti":
+            return value.isoformat()
+        if code == "tg":
+            return f"{value.day:02d}/{value.month:02d}/{value.year:04d}"
+        if code == "ta":
+            return f"{value.month:02d}/{value.day:02d}/{value.year:04d}"
+        raise ValueError(f"expected datetime, got {type(value).__name__}")
+
+    offset = _offset(value)
+    if code == "ti":
+        return value.isoformat()
+    if value.microsecond:
+        raise ValueError("this format has no fractional seconds")
+    clock = f"{value.hour:02d}:{value.minute:02d}:{value.second:02d}"
+    zoned = f"{clock} {offset}" if offset else clock
+    if not isinstance(value, datetime):
+        return zoned
+    if code == "tg":
+        return f"{value.day:02d}/{value.month:02d}/{value.year:04d} {zoned}"
+    if code == "ta":
+        return f"{value.month:02d}/{value.day:02d}/{value.year:04d} {zoned}"
+
+    # Unlike strftime, ctime() names the day and month in English in any locale.
+    text = value.ctime()
+    weekday, month = text[:3], text[4:7]
+    if code in ("tc", "ts"):
+        if offset:
+            raise ValueError("this format has no UTC offset")
+        return text if code == "tc" else text[4:19]
+    if not offset:
+        raise ValueError("this format needs a UTC offset")
+    if code == "te":
+        return f"{weekday}, {value.day:02d} {month} {value.year:04d} {zoned}"
+    return f"{value.day:02d}/{month}/{value.year:04d}:{zoned}"
+
+
+_DATE_TYPES = frozenset(("ti", "tg", "ta", "te", "th", "tt", "tc", "ts"))
+
+
+class _Date:
+    """Render a value of a built-in date type, which ``strftime`` does not know."""
+
+    def __init__(self, value: date | time) -> None:
+        self.value = value
+
+    def __str__(self) -> str:
+        return str(self.value)
+
+    def __repr__(self) -> str:
+        return repr(self.value)
+
+    def __format__(self, spec: str) -> str:
+        code = spec[-2:]
+        if code not in _DATE_TYPES:
+            return format(self.value, spec)
+        try:
+            text = _render_date(self.value, code)
+        except ValueError as exc:
+            raise ValueError(
+                f"cannot format {self.value!r} as {code!r}: {exc}"
+            ) from None
+        return format(text, spec[:-2])
+
+
+_FIELD_TOKEN_RE = re.compile(r"\{\{|\}\}|\{([^{}]*)\}")
+_OPTIONAL_NAME_RE = re.compile(r"[^\W\d]\w*\?")
+
+
+def _escaped_braces_prefix(separator: str) -> str:
+    """Keep the literal ``{{`` / ``}}`` escapes of a separator that is being dropped."""
+    idx = max(separator.rfind("{{"), separator.rfind("}}"))
+    return separator[: idx + 2] if idx != -1 else ""
+
+
+def _resolve_optional_layout(pattern: str, named: Dict[str, Any]) -> str:
+    """Resolve optional ``{name?}`` placeholders to plain names or drop omitted segments."""
+    tokens = list(_FIELD_TOKEN_RE.finditer(pattern))
+    fields = [m for m in tokens if m.group(1) is not None]
+    if not fields:
+        return pattern
+
+    parsed: List[Tuple[re.Match[str], str, str, bool]] = []
+    has_optional = False
+    for m in fields:
+        inner = m.group(1)
+        # Split field name from optional !conversion / :format_spec.
+        sep_idx = len(inner)
+        for ch in ("!", ":"):
+            idx = inner.find(ch)
+            if idx != -1 and idx < sep_idx:
+                sep_idx = idx
+        field_name = inner[:sep_idx]
+        suffix = inner[sep_idx:]
+        # Only a plain ``{name?}`` is optional for the parser; ``{b?:d}``,
+        # ``{?}`` and ``{0?}`` are required fields.
+        is_optional = not suffix and _OPTIONAL_NAME_RE.fullmatch(field_name) is not None
+        if field_name.endswith("?"):
+            has_optional = True
+            field_name = field_name[:-1]
+        parsed.append((m, field_name, suffix, is_optional))
+
+    if not has_optional:
+        return pattern
+
+    out: List[str] = [pattern[: parsed[0][0].start()]]
+    first = True
+    prev_end = parsed[0][0].start()
+    for m, field_name, suffix, is_optional in parsed:
+        separator = pattern[prev_end : m.start()]
+        prev_end = m.end()
+        if is_optional and (field_name not in named or named[field_name] is None):
+            out.append(_escaped_braces_prefix(separator))
+            continue
+        if not first:
+            out.append(separator)
+        else:
+            out.append(_escaped_braces_prefix(separator))
+        first = False
+        out.append(f"{{{field_name}{suffix}}}")
+    out.append(pattern[prev_end:])
+    return "".join(out)
+
+
 def _prepare_capture_pattern(pattern: str) -> tuple[str, list[int]]:
     """Use one slot per positional capture, retaining indices for direct calls."""
     if not re.search(r"\{[0-9]+[!:}]", pattern):
@@ -152,6 +301,8 @@ def _format_args_kwargs(
     def operand(value: Any, constraint: FieldConstraint) -> Any:
         if constraint["type"] == "F" and isinstance(value, (int, float, Decimal)):
             return _FixedDecimal(value)
+        if constraint["type"] in _DATE_TYPES and isinstance(value, (date, time)):
+            return _Date(value)
         return value
 
     args: List[Any] = []
@@ -165,7 +316,8 @@ def _format_args_kwargs(
         elif pos_idx < len(fixed):
             args.append(operand(fixed[pos_idx], constraint))
             pos_idx += 1
-    return pattern.format(*args, **kwargs)
+    resolved = _resolve_optional_layout(pattern, named)
+    return resolved.format(*args, **kwargs)
 
 
 def _constraints_from_parser(parser: FormatParser) -> List[FieldConstraint]:
@@ -189,6 +341,42 @@ def _constraints_from_parser(parser: FormatParser) -> List[FieldConstraint]:
             )
         )
     return constraints
+
+
+_EXPLICIT_PRESENTATION_RE = re.compile(
+    r"(?:.?[<>=^])?[+ -]?#?0?[0-9]*,?(?:\.[0-9]+)?([seEgG%])", re.DOTALL
+)
+
+
+# Keep the sign and alternate form, but omit padding when measuring width.
+_RADIX_SPEC_RE = re.compile(r"(?:.?[<>=^])?([+ -]?#?)[0-9]*([boxX])", re.DOTALL)
+
+
+def _explicit_presentations(
+    pattern: str, field_count: int
+) -> list[tuple[str, str | None, str]]:
+    try:
+        fields = [
+            (spec, conversion)
+            for _, name, spec, conversion in Formatter().parse(pattern)
+            if name is not None
+        ]
+    except ValueError:
+        return []
+    if len(fields) != field_count:
+        return []
+    presentations = []
+    for spec, conversion in fields:
+        match = _EXPLICIT_PRESENTATION_RE.fullmatch(spec)
+        radix = _RADIX_SPEC_RE.fullmatch(spec)
+        presentations.append(
+            (
+                match[1] if match else "",
+                conversion,
+                radix[1] + radix[2] if radix else "",
+            )
+        )
+    return presentations
 
 
 class BidirectionalPattern:
@@ -234,6 +422,9 @@ class BidirectionalPattern:
         self._extra_types: Optional[ExtraTypes] = extra_types
         self._field_constraints: List[FieldConstraint] = _constraints_from_parser(
             self._parser
+        )
+        self._presentations = _explicit_presentations(
+            pattern, len(self._field_constraints)
         )
 
     def parse(
@@ -314,6 +505,12 @@ class BidirectionalPattern:
         """
         Validate values against format constraints.
 
+        Explicit string fields require strings (or a string conversion).
+        Scientific, general-number and percentage fields require int, float or
+        Decimal values. Fields without a presentation code stay unconstrained
+        by type. Binary, octal and hexadecimal widths include the sign
+        and any base prefix. For example, 255 fits in ``{n:02x}`` as ``ff``.
+
         Args:
             values: Dict (for named fields), tuple or list (for positional), or ParseResult
 
@@ -376,6 +573,38 @@ class BidirectionalPattern:
                         f"Field '{field_name or i}': expected float, got {type(value).__name__}"
                     )
 
+            elif field_type in _DATE_TYPES and field_type not in (
+                self._extra_types or {}
+            ):
+                if isinstance(value, (date, time)):
+                    try:
+                        _render_date(value, field_type)
+                    except ValueError as exc:
+                        errors.append(f"Field '{field_name or i}': {exc}")
+                else:
+                    expected = "time" if field_type == "tt" else "datetime"
+                    errors.append(
+                        f"Field '{field_name or i}': expected {expected}, got {type(value).__name__}"
+                    )
+
+            radix_spec = ""
+            if self._presentations:
+                presentation, conversion, radix_spec = self._presentations[i]
+                converts_to_string = conversion in ("s", "r", "a")
+                value_type = "str" if converts_to_string else type(value).__name__
+                if presentation == "s" and not (
+                    converts_to_string or isinstance(value, str)
+                ):
+                    errors.append(
+                        f"Field '{field_name or i}': expected str, got {value_type}"
+                    )
+                elif presentation in ("e", "E", "g", "G", "%") and (
+                    converts_to_string or not isinstance(value, (int, float, Decimal))
+                ):
+                    errors.append(
+                        f"Field '{field_name or i}': expected a number, got {value_type}"
+                    )
+
             # Width/precision validation for strings
             if isinstance(value, str):
                 if precision is not None and len(value) > precision:
@@ -389,11 +618,11 @@ class BidirectionalPattern:
 
             # Width validation for integers (zero-padded)
             if isinstance(value, int) and width is not None:
-                # Check if value fits in width with zero-padding
-                # Need to account for sign if negative
-                value_str = str(abs(value))
-                sign_len = 1 if value < 0 else 0
-                if len(value_str) + sign_len > width:
+                if radix_spec and field_type == "d":
+                    size = len(int.__format__(value, radix_spec))
+                else:
+                    size = len(str(abs(value))) + (1 if value < 0 else 0)
+                if size > width:
                     errors.append(
                         f"Field '{field_name or i}': integer {value} exceeds width {width} (with zero-padding)"
                     )

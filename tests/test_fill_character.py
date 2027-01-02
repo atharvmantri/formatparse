@@ -250,3 +250,45 @@ def test_zero_fill_with_equals_alignment_negative():
     assert parse("{x:0=4d}", "-001").named["x"] == -1
     assert parse("{x:0=4d}", "-000").named["x"] == 0
     assert parse("{x:0=#8x}", "-0x000ff").named["x"] == -255
+
+
+@pytest.mark.parametrize("case_sensitive", [True, False])
+def test_integer_fill_case_matches_flag(case_sensitive):
+    """Issue #324: a folded integer fill is padding only in case-insensitive mode."""
+    assert parse("{x:A=5d}", "AAA42", case_sensitive=case_sensitive).named["x"] == 42
+    result = parse("{x:A=5d}", "aaa42", case_sensitive=case_sensitive)
+    if case_sensitive:
+        assert result is None
+    else:
+        assert result.named["x"] == 42
+
+
+@pytest.mark.parametrize("case_sensitive", [True, False])
+@pytest.mark.parametrize("pattern", ["{x:A>5s}", "{x:A>5.2s}"])
+def test_string_fill_case_matches_flag(pattern, case_sensitive):
+    """Issue #324: folded string padding is stripped only in case-insensitive mode."""
+    assert parse(pattern, "AAA42", case_sensitive=case_sensitive).named["x"] == "42"
+    result = parse(pattern, "aaa42", case_sensitive=case_sensitive)
+    if case_sensitive:
+        assert result is None or result.named["x"] == "aaa42"
+    else:
+        assert result.named["x"] == "42"
+
+
+def test_content_with_opposite_case_fill_is_kept():
+    """Real letters that differ in case from the fill are not padding by default."""
+    assert parse("{x:o>5s}", "Oscar").named["x"] == "Oscar"
+    assert parse("{x:o<s}", "HELLO").named["x"] == "HELLO"
+    assert parse("{x:o^s}", "OscarO").named["x"] == "OscarO"
+    assert parse("{x:x<8.8}", "XYZxxxxx").named["x"] == "XYZxxxxx"
+    assert parse("{x:x>8.8}", "xxxxxABX").named["x"] == "ABX"
+    assert parse("{x:x>8}", "xxxxxXYZ").named["x"] == "XYZ"
+    assert parse("{x:x>8}", "xxxxxXYZ", case_sensitive=True).named["x"] == "XYZ"
+
+
+def test_hex_digit_fill_keeps_its_case_in_integers():
+    """A fill that is a hex digit keeps its case, so significant digits stay."""
+    assert parse("{x:a=6x}", "aaaA1F", case_sensitive=True).named["x"] == 0xA1F
+    assert parse("{x:a=6X}", "aaaA1F").named["x"] == 0xA1F
+    assert parse("{x:a=4X}", "ABCD").named["x"] == 0xABCD
+    assert parse("{x:b=4x}", "Bead").named["x"] == 0xBEAD

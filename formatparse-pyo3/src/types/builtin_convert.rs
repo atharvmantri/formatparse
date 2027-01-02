@@ -47,7 +47,11 @@ pub fn parse_integer_text(
     value: &str,
     case_sensitive: bool,
 ) -> Result<i64, String> {
-    if spec.fill.is_none() && spec.alignment != Some('=') && spec.original_type_char.is_none() {
+    if spec.fill.is_none()
+        && spec.alignment != Some('=')
+        && spec.original_type_char.is_none()
+        && !spec.grouping
+    {
         if let Ok(n) = value.trim().parse::<i64>() {
             return Ok(n);
         }
@@ -59,6 +63,15 @@ pub fn parse_integer_text(
     let fill = spec.fill.filter(|&fill_ch| fill_ch != '0');
     if let (Some(fill_ch), Some('=')) = (fill, spec.alignment) {
         let min_digits = formatparse_core::integer_min_digits(spec);
+        // A fill that is a digit of the field's radix keeps its case: in a hex field `aaaA1F`
+        // keeps `A1F`. Any other folded fill character cannot be a digit, so it is padding.
+        let radix: u32 = match spec.original_type_char {
+            Some('x' | 'X') => 16,
+            Some('o') => 8,
+            Some('b') => 2,
+            _ => 10,
+        };
+        let case_sensitive = case_sensitive || fill_ch.is_digit(radix);
         if trimmed_str.starts_with('-') || trimmed_str.starts_with('+') {
             let sign_char = &trimmed_str[..1];
             let rest = trim_integer_fill(&trimmed_str[1..], fill_ch, min_digits, case_sensitive);
@@ -93,6 +106,9 @@ pub fn parse_integer_text(
     // Keep the sign when parsing. The magnitude of i64::MIN exceeds i64::MAX.
     let digit_start = trimmed_str.len() - digits.len();
     trimmed_str.replace_range(sign_len..digit_start, "");
+    if spec.grouping && radix == 10 {
+        trimmed_str.retain(|c| c != ',');
+    }
     i64::from_str_radix(&trimmed_str, radix)
         .map_err(|_| format!("Could not convert '{}' to integer", value))
 }
@@ -176,6 +192,7 @@ pub(crate) fn decimal_text(padding: Option<(char, char)>, text: &str) -> String 
     text.to_owned()
 }
 
+/// Whether `ch` matches fill `fill`. Case-insensitive matching uses the decimal fold.
 pub(crate) fn match_fill_char(ch: char, fill: char, case_sensitive: bool) -> bool {
     if case_sensitive {
         ch == fill
@@ -184,19 +201,94 @@ pub(crate) fn match_fill_char(ch: char, fill: char, case_sensitive: bool) -> boo
     }
 }
 
-pub(crate) fn trim_fill_start(text: &str, fill: char, case_sensitive: bool) -> &str {
-    match text.chars().next() {
-        Some(first) if match_fill_char(first, fill, case_sensitive) => {
-            text.trim_start_matches(first)
-        }
-        _ => text,
+/// Character count of the padding run at the start of `chars`, where `chars` reads the
+/// text from one end. A run is one repeated character, so `xxxxxX` with fill `x` gives 5.
+/// shortcut: in case-insensitive mode a run of one opposite-case character is content
+/// (`Oscar` with fill `o` keeps its `O`), so real letters are not dropped. Upgrade: when the
+/// field width proves that the character is padding.
+fn fill_run_len(
+    chars: impl Iterator<Item = char> + Clone,
+    fill: char,
+    case_sensitive: bool,
+) -> usize {
+    let Some(first) = chars.clone().next() else {
+        return 0;
+    };
+    if !match_fill_char(first, fill, case_sensitive) {
+        return 0;
+    }
+    let n = chars.take_while(|&c| c == first).count();
+    if case_sensitive || first == fill || n >= 2 {
+        n
+    } else {
+        0
     }
 }
 
+/// Character count of the fill padding at the start of `text`.
+pub(crate) fn leading_fill_len(text: &str, fill: char, case_sensitive: bool) -> usize {
+    fill_run_len(text.chars(), fill, case_sensitive)
+}
+
+/// Character count of the fill padding at the end of `text`.
+pub(crate) fn trailing_fill_len(text: &str, fill: char, case_sensitive: bool) -> usize {
+    fill_run_len(text.chars().rev(), fill, case_sensitive)
+}
+
+pub(crate) fn trim_fill_start(text: &str, fill: char, case_sensitive: bool) -> &str {
+    let n = leading_fill_len(text, fill, case_sensitive);
+    if n == 0 {
+        return text;
+    }
+    let cut = text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    &text[cut..]
+}
+
 pub(crate) fn trim_fill_end(text: &str, fill: char, case_sensitive: bool) -> &str {
-    match text.chars().next_back() {
-        Some(last) if match_fill_char(last, fill, case_sensitive) => text.trim_end_matches(last),
-        _ => text,
+    let n = trailing_fill_len(text, fill, case_sensitive);
+    if n == 0 {
+        return text;
+    }
+    let cut = text.char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i);
+    &text[..cut]
+}
+
+/// Normalize non-ASCII Unicode decimal digits (`Nd`) to ASCII `'0'..='9'`.
+/// Returns `Cow::Borrowed` without allocating when the input is pure ASCII.
+fn normalize_unicode_decimal_digits(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.is_ascii() {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    const ZEROS: &[u32] = &[
+        0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6,
+        0x0D66, 0x0DE6, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0,
+        0x1A80, 0x1A90, 0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0,
+        0xAA50, 0xABF0, 0xFF10, 0x104A0, 0x10D30, 0x11066, 0x110F0, 0x11136, 0x111D0, 0x112F0,
+        0x11450, 0x114D0, 0x11650, 0x116C0, 0x11730, 0x118E0, 0x11950, 0x11C50, 0x11D50, 0x11DA0,
+        0x11F50, 0x16A60, 0x16AC0, 0x16B50, 0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6, 0x1E140,
+        0x1E2F0, 0x1E4F0, 0x1E950, 0x1FBF0,
+    ];
+    let mut out = String::with_capacity(value.len());
+    let mut changed = false;
+    for ch in value.chars() {
+        let cp = ch as u32;
+        if cp >= 0x0660 {
+            let idx = ZEROS.partition_point(|&z| z <= cp);
+            if idx > 0 {
+                let offset = cp - ZEROS[idx - 1];
+                if offset < 10 {
+                    out.push((b'0' + offset as u8) as char);
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(value)
     }
 }
 
@@ -233,16 +325,34 @@ pub fn convert_builtin_scalar(
             Err(e) => ConvertOutcome::Err(e),
         },
         // Preserve the original digits and exponent for decimal.Decimal, including scans.
-        FieldType::Float if spec.original_type_char == Some('F') => ConvertOutcome::Ok(
-            ConvertedScalar::Decimal(decimal_text(spec.decimal_padding(), value)),
-        ),
-        FieldType::Float => match value.parse::<f64>() {
-            Ok(n) => ConvertOutcome::Ok(ConvertedScalar::Float(n)),
-            Err(_) => match value.trim().parse::<f64>() {
+        FieldType::Float if spec.original_type_char == Some('F') => {
+            let cleaned: std::borrow::Cow<'_, str> = if spec.grouping {
+                std::borrow::Cow::Owned(value.replace(',', ""))
+            } else {
+                std::borrow::Cow::Borrowed(value)
+            };
+            ConvertOutcome::Ok(ConvertedScalar::Decimal(decimal_text(
+                spec.decimal_padding(),
+                &cleaned,
+            )))
+        }
+        FieldType::Float => {
+            let cleaned: std::borrow::Cow<'_, str> = if spec.grouping {
+                std::borrow::Cow::Owned(value.replace(',', ""))
+            } else {
+                std::borrow::Cow::Borrowed(value)
+            };
+            let norm = normalize_unicode_decimal_digits(&cleaned);
+            match norm.parse::<f64>() {
                 Ok(n) => ConvertOutcome::Ok(ConvertedScalar::Float(n)),
-                Err(_) => ConvertOutcome::Err(format!("Could not convert '{}' to float", value)),
-            },
-        },
+                Err(_) => match norm.trim().parse::<f64>() {
+                    Ok(n) => ConvertOutcome::Ok(ConvertedScalar::Float(n)),
+                    Err(_) => {
+                        ConvertOutcome::Err(format!("Could not convert '{}' to float", value))
+                    }
+                },
+            }
+        }
         FieldType::Boolean => {
             let b = match value.len() {
                 1 => value == "1",
@@ -262,7 +372,8 @@ pub fn convert_builtin_scalar(
         | FieldType::NonWhitespace
         | FieldType::NonDigits => ConvertOutcome::Ok(ConvertedScalar::String(value.to_string())),
         FieldType::NumberWithThousands => {
-            let cleaned = value.trim().replace(",", "").replace(".", "");
+            let norm = normalize_unicode_decimal_digits(value);
+            let cleaned = norm.trim().replace(",", "").replace(".", "");
             match cleaned.parse::<i64>() {
                 Ok(n) => ConvertOutcome::Ok(ConvertedScalar::Integer(n)),
                 Err(_) => ConvertOutcome::Err(format!(
@@ -271,15 +382,19 @@ pub fn convert_builtin_scalar(
                 )),
             }
         }
-        FieldType::Scientific => match value.parse::<f64>() {
-            Ok(n) => ConvertOutcome::Ok(ConvertedScalar::Float(n)),
-            Err(_) => ConvertOutcome::Err(format!(
-                "Could not convert '{}' to scientific notation",
-                value
-            )),
-        },
+        FieldType::Scientific => {
+            let norm = normalize_unicode_decimal_digits(value);
+            match norm.trim().parse::<f64>() {
+                Ok(n) => ConvertOutcome::Ok(ConvertedScalar::Float(n)),
+                Err(_) => ConvertOutcome::Err(format!(
+                    "Could not convert '{}' to scientific notation",
+                    value
+                )),
+            }
+        }
         FieldType::GeneralNumber => {
-            let trimmed = value.trim();
+            let norm = normalize_unicode_decimal_digits(value);
+            let trimmed = norm.trim();
             let lower = trimmed.to_lowercase();
             if lower == "nan" {
                 ConvertOutcome::Ok(ConvertedScalar::Float(f64::NAN))
@@ -302,7 +417,8 @@ pub fn convert_builtin_scalar(
             }
         }
         FieldType::Percentage => {
-            let trimmed = value.trim_end_matches('%').trim();
+            let norm = normalize_unicode_decimal_digits(value);
+            let trimmed = norm.trim_end_matches('%').trim();
             match trimmed.parse::<f64>() {
                 Ok(n) => ConvertOutcome::Ok(ConvertedScalar::Float(n / 100.0)),
                 Err(_) => {
